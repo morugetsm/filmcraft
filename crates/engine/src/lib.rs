@@ -583,6 +583,9 @@ pub struct EditorState {
     /// The mask being edited on the Program monitor (Effect Controls selection).
     #[serde(default)]
     pub selected_mask: Option<masks::MaskSel>,
+    /// Copy/paste buffer for masks in Effect Controls; never project data.
+    #[serde(skip)]
+    pub mask_clipboard: Option<filmcraft_project::Mask>,
     /// The effect selected in Effect Controls (its header or one of its properties): Motion and
     /// Transform show their handles on the Program monitor. Selecting a mask clears it, and
     /// selecting an effect clears the mask selection.

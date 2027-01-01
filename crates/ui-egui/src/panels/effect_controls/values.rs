@@ -127,7 +127,9 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, target: &ParamTarg
             }
             Row::new().show(ui, |ui, _| {
                 for (axis, current, other) in [("x", p.x, p.y), ("y", p.y, p.x)] {
-                    let range = limits.map_or(-100_000.0..=100_000.0, |[w, h]| 0.0..=if axis == "x" { w } else { h });
+                    let default_range =
+                        if matches!(target, ParamTarget::Effect { mask: Some(_), .. }) && pd.id == "size" { 0.1..=1.0e9 } else { -100_000.0..=100_000.0 };
+                    let range = limits.map_or(default_range, |[w, h]| 0.0..=if axis == "x" { w } else { h });
                     let events = NumberField::new(format!("{label} {axis}"), Bind::given(Some(current)))
                         .range(range)
                         .step(0.1)

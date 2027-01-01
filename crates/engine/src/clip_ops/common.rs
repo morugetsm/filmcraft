@@ -203,7 +203,7 @@ pub(super) fn retime_effect(e: &mut filmcraft_project::EffectInstance, from: &Tr
         }
     }
     for m in &mut e.masks {
-        for p in [&mut m.path, &mut m.feather, &mut m.opacity, &mut m.expansion] {
+        for p in m.params_mut() {
             for k in &mut p.keyframes {
                 k.time = map(k.time);
             }

@@ -6,10 +6,11 @@
 //! and `mask` (index, default: the selected mask). Path geometry is in clip pixels. Edits at the
 //! playhead add/replace a keyframe when animated, except segment splits which subdivide all keys;
 //! keyframe commands (`effects.addKeyframe`, `effects.toggleAnimation`, …) take `"mask": n` to
-//! address `path` / `feather` / `opacity` / `expansion`. Every edit is one undo step (`merge`: a
+//! address path / position / size / anchor / feather / opacity / expansion. Every edit is one undo step (`merge`: a
 //! key folds a continuous drag into one step).
 
 use filmcraft_geom::{Affine, Vec2};
+use filmcraft_project::mask::MASK_PARAMS;
 use filmcraft_project::{ClipId, EffectInstance, Mask, MaskMode, MaskPath, MaskVertex, ParamDef, ParamValue, TrackKind, TrackMethod};
 use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
@@ -42,10 +43,22 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             add,
         ),
         spec("masks.remove", "Delete Mask", r#"{"clip":id?,"effect":index|id?,"mask":n?}"#, remove),
+        CommandSpec {
+            id: "masks.copy",
+            label: "Copy Mask",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"clip":id,"effect":index|id,"mask":n}"#,
+            enabled: has_seq,
+            run: copy_mask,
+            journal: false,
+            named: crate::commands::NamedKeys::NONE,
+        },
+        spec("masks.paste", "Paste Mask", r#"{"clip":id,"effect":index|id}"#, paste_mask),
         spec(
             "masks.set",
             "Change Mask",
-            r#"{"clip":id?,"effect":index|id?,"mask":n?,"name":str?,"inverted":bool?,"mode":"none|add|subtract|intersect|lighten|darken|difference"?,"trackMethod":"position|positionRotation|positionScaleRotation"?,"feather":px?,"opacity":pct?,"expansion":px?,"path":path?,"time":ticks?,"merge":key?}"#,
+            r#"{"clip":id?,"effect":index|id?,"mask":n?,"name":str?,"position":[x,y]? ,"size":[width,height]? ,"anchor":[x,y]? ,"inverted":bool?,"mode":"none|add|subtract|intersect|lighten|darken|difference"?,"trackMethod":"position|positionRotation|positionScaleRotation"?,"feather":px?,"opacity":pct?,"expansion":px?,"path":path?,"time":ticks?,"merge":key?}"#,
             set,
         ),
         spec(
@@ -64,7 +77,12 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             track,
         ),
         spec("masks.toggleVertexSmooth", "Convert Mask Vertex", r#"{"clip":id?,"effect":index|id?,"mask":n?,"vertex":n}"#, toggle_smooth),
-        spec("masks.roundCorners", "Round Mask Corners", r#"{"clip":id?,"effect":index|id?,"mask":n?,"radius":px,"vertices":[n]?}"#, round_corners),
+        spec(
+            "masks.roundCorners",
+            "Round Mask Corners",
+            r#"{"clip":id?,"effect":index|id?,"mask":n?,"radius":px,"adjustable":bool?,"vertices":[n]?}"#,
+            round_corners,
+        ),
         CommandSpec {
             id: "masks.select",
             label: "Select Mask",
@@ -207,9 +225,6 @@ fn edit_mask<R>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(&mut Mas
     }
 }
 
-/// The parameters of a mask that can be animated ([`Mask::param_mut`]).
-const MASK_PARAMS: [&str; 4] = ["path", "feather", "opacity", "expansion"];
-
 /// The timeline time a mask edit or read uses on `it`: the explicit time `at` (held inside the
 /// clip), else the playhead `ph` held on one of the clip's frames, where the stopwatch keys.
 fn mask_time(it: &filmcraft_project::TrackItem, at: Option<Tick>, ph: Tick, rate: filmcraft_time::FrameRate) -> Tick {
@@ -237,6 +252,8 @@ fn replace_tail_key(prm: &mut filmcraft_project::Param, mt: Tick, tail: Option<T
 }
 
 fn set_path_at(m: &mut Mask, t: Tick, path: MaskPath) {
+    m.roundness_base = None;
+    m.corner_radius = 0.0;
     m.path.set_at(t, ParamValue::Path(path));
 }
 
@@ -322,6 +339,46 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+fn copy_mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let clip = target_clip(s, p)?;
+    let selected = s.state.selected_mask;
+    let effect = p.get("effect").cloned();
+    let index = u64_p(p, "mask").map(|v| v as usize).or(selected.filter(|v| v.clip == clip).map(|v| v.mask)).ok_or_else(|| bad("masks.copy", "need `mask`"))?;
+    let seq = s.active_sequence().ok_or(EngineError::NoSequence)?;
+    let (_, item) = seq.find_item(clip).ok_or_else(|| bad("masks.copy", "no such clip"))?;
+    let effect_index = effect_index(&item.effects, effect.as_ref(), selected, clip).ok_or_else(|| bad("masks.copy", "no such effect"))?;
+    let mask = item.effects.get(effect_index).and_then(|e| e.masks.get(index)).cloned().ok_or_else(|| bad("masks.copy", "no such mask"))?;
+    s.state.mask_clipboard = Some(mask);
+    Ok(Value::Null)
+}
+
+fn paste_mask(s: &mut Session, p: &Value) -> Result<Value> {
+    let Some(mask) = s.state.mask_clipboard.clone() else { return Err(bad("masks.paste", "copy a mask first")) };
+    let clip = target_clip(s, p)?;
+    let effect = p.get("effect").cloned();
+    let sel = s.state.selected_mask;
+    let seq_id = s.state.active_sequence.ok_or(EngineError::NoSequence)?;
+    s.edit("Paste Mask", move |project, state| {
+        let q = project.sequence_mut(seq_id).ok_or(EngineError::NoSequence)?;
+        let (_, item) = q.find_item_mut(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
+        let ei = effect_index(&item.effects, effect.as_ref(), sel, clip).ok_or_else(|| bad("masks.paste", "no such effect on destination clip"))?;
+        let effect = item.effects.get_mut(ei).ok_or_else(|| bad("masks.paste", "no such effect on destination clip"))?;
+        let base = format!("{} Copy", mask.name);
+        let mut name = base.clone();
+        let mut suffix = 2_u32;
+        while effect.masks.iter().any(|m| m.name == name) {
+            name = format!("{base} {suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        let index = effect.masks.len();
+        let mut copy = mask;
+        copy.name = name;
+        effect.masks.push(copy);
+        state.selected_mask = Some(MaskSel { clip, effect: ei, mask: index });
+        Ok(json!({"mask": index}))
+    })
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let path = match p.get("path") {
         Some(v) => Some(path_from_json(v).ok_or_else(|| bad("masks.set", "bad `path`"))?),
@@ -336,11 +393,63 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let name = str_p(p, "name").map(str::to_string);
+    let position = p
+        .get("position")
+        .map(|v| {
+            pt(v)
+                .filter(|point| point.x.is_finite() && point.y.is_finite() && point.x.abs() <= 1.0e9 && point.y.abs() <= 1.0e9)
+                .ok_or_else(|| bad("masks.set", "position must be finite and within supported bounds"))
+        })
+        .transpose()?;
+    let size = p
+        .get("size")
+        .map(|v| {
+            pt(v)
+                .filter(|size| size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 && size.x <= 1.0e9 && size.y <= 1.0e9)
+                .ok_or_else(|| bad("masks.set", "size must be positive and within supported bounds"))
+        })
+        .transpose()?;
+    let anchor = p
+        .get("anchor")
+        .map(|v| {
+            pt(v)
+                .filter(|point| point.x.is_finite() && point.y.is_finite() && point.x.abs() <= 1.0e9 && point.y.abs() <= 1.0e9)
+                .ok_or_else(|| bad("masks.set", "anchor must be finite and within supported bounds"))
+        })
+        .transpose()?;
     let inverted = bool_p(p, "inverted");
     let nums: Vec<(&str, f64)> = ["feather", "opacity", "expansion"].into_iter().filter_map(|k| f64_p(p, k).map(|v| (k, v))).collect();
     edit_mask(s, p, "Change Mask", move |m, t| {
         if let Some(n) = name {
             m.name = n;
+        }
+        if let Some(path) = path {
+            set_path_at(m, t, path);
+        }
+        if let Some(anchor) = anchor {
+            validate_geometry_param(m, "anchor", &ParamValue::Vec2(anchor), t, "masks.set")?;
+            // Position and Anchor start at the same point, but must stop following each other as
+            // soon as either is edited. Preserve the current Position before changing Anchor.
+            let default_position = m.position_at(t);
+            if m.position_param.is_none() {
+                m.position_param = Some(filmcraft_project::Param::new(ParamValue::Vec2(default_position)));
+            }
+            let default_anchor = m.anchor_at(t);
+            let param = m.anchor_param.get_or_insert_with(|| filmcraft_project::Param::new(ParamValue::Vec2(default_anchor)));
+            param.set_at(t, ParamValue::Vec2(anchor));
+            m.anchor = Some(anchor);
+        }
+        if let Some(position) = position {
+            validate_geometry_param(m, "position", &ParamValue::Vec2(position), t, "masks.set")?;
+            let default_position = m.position_at(t);
+            let param = m.position_param.get_or_insert_with(|| filmcraft_project::Param::new(ParamValue::Vec2(default_position)));
+            param.set_at(t, ParamValue::Vec2(position));
+        }
+        if let Some(size) = size {
+            validate_geometry_param(m, "size", &ParamValue::Vec2(size), t, "masks.set")?;
+            let default_size = m.size_at(t);
+            let param = m.size_param.get_or_insert_with(|| filmcraft_project::Param::new(ParamValue::Vec2(default_size)));
+            param.set_at(t, ParamValue::Vec2(size));
         }
         if let Some(i) = inverted {
             m.inverted = i;
@@ -361,12 +470,47 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 prm.set_at(t, ParamValue::Float(v));
             }
         }
-        if let Some(path) = path {
-            set_path_at(m, t, path);
-        }
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Older masks derive geometry from their path until a value is edited or animated.
+pub(crate) fn ensure_geometry_param(mask: &mut Mask, id: &str, mt: Tick) {
+    if mask.param(id).is_some() {
+        return;
+    }
+    let param = |point| Some(filmcraft_project::Param::new(ParamValue::Vec2(point)));
+    match id {
+        "position" => mask.position_param = param(mask.position_at(mt)),
+        "size" => mask.size_param = param(mask.size_at(mt)),
+        "anchor" => mask.anchor_param = param(mask.anchor_at(mt)),
+        _ => {}
+    }
+}
+
+/// Reject invalid values for the mask's independently animatable geometry parameters.
+pub(crate) fn validate_geometry_param(m: &Mask, id: &str, value: &ParamValue, t: Tick, command: &str) -> Result<()> {
+    match (id, value) {
+        ("position" | "anchor", ParamValue::Vec2(point)) if point.x.is_finite() && point.y.is_finite() && point.x.abs() <= 1.0e9 && point.y.abs() <= 1.0e9 => {
+            Ok(())
+        }
+        ("position" | "anchor", _) => Err(bad(command, format!("{id} must be finite and within supported bounds"))),
+        ("size", ParamValue::Vec2(size)) if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 && size.x <= 1.0e9 && size.y <= 1.0e9 => {
+            let (_, width, height) = Mask::bounds(&m.path_at(t));
+            if !width.is_finite() || !height.is_finite() || width <= f64::EPSILON || height <= f64::EPSILON {
+                return Err(bad(command, "cannot size an empty mask path"));
+            }
+            let (sx, sy) = (size.x / width, size.y / height);
+            if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 && sx <= 1.0e6 && sy <= 1.0e6 {
+                Ok(())
+            } else {
+                Err(bad(command, "mask size is outside the supported range"))
+            }
+        }
+        ("size", _) => Err(bad(command, "size must be positive and within supported bounds")),
+        _ => Ok(()),
+    }
 }
 
 fn move_vertex(s: &mut Session, p: &Value) -> Result<Value> {
@@ -382,12 +526,15 @@ fn move_vertex(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("masks.moveVertex", "need `to` or `delta`"));
     }
     edit_mask(s, p, "Move Mask Vertex", move |m, t| {
+        let shown_path = m.transformed_path_at(t);
+        let shown_vertex = shown_path.vertices.get(vi).copied().ok_or_else(|| bad("masks.moveVertex", format!("no vertex {vi}")))?;
         let mut path = m.path_at(t);
         let v = path.vertices.get_mut(vi).ok_or_else(|| bad("masks.moveVertex", format!("no vertex {vi}")))?;
         match handle.as_str() {
             "in" | "out" => {
-                let cur = if handle == "in" { v.p + v.t_in } else { v.p + v.t_out };
+                let cur = if handle == "in" { shown_vertex.p + shown_vertex.t_in } else { shown_vertex.p + shown_vertex.t_out };
                 let target = to.unwrap_or_else(|| cur + delta.unwrap_or_default());
+                let target = m.base_point_from_transformed(t, target);
                 let tan = target - v.p;
                 if handle == "in" {
                     v.t_in = tan;
@@ -402,7 +549,8 @@ fn move_vertex(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             _ => {
-                v.p = to.unwrap_or_else(|| v.p + delta.unwrap_or_default());
+                let target = to.unwrap_or_else(|| shown_vertex.p + delta.unwrap_or_default());
+                v.p = m.base_point_from_transformed(t, target);
             }
         }
         set_path_at(m, t, path);
@@ -427,6 +575,7 @@ fn move_vertices(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let d = p.get("delta").and_then(pt).ok_or_else(|| bad(ID, "need `delta`"))?;
     edit_mask(s, p, "Move Mask Vertex", move |m, t| {
+        let d = m.base_vector_from_transformed(t, d);
         let mut path = m.path_at(t);
         for &vi in &only {
             let v = path.vertices.get_mut(vi).ok_or_else(|| bad(ID, format!("no vertex {vi}")))?;
@@ -439,10 +588,24 @@ fn move_vertices(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn translate(s: &mut Session, p: &Value) -> Result<Value> {
-    let d = p.get("delta").and_then(pt).ok_or_else(|| bad("masks.translate", "need `delta`"))?;
+    let d = p.get("delta").and_then(pt).ok_or_else(|| bad("masks.translate", "need delta"))?;
+    if !d.x.is_finite() || !d.y.is_finite() {
+        return Err(bad("masks.translate", "delta must be finite"));
+    }
     edit_mask(s, p, "Move Mask", move |m, t| {
-        let path = m.path_at(t).transformed(&Affine::translate(d.x, d.y));
-        set_path_at(m, t, path);
+        let position = m.position_at(t) + d;
+        if !position.x.is_finite() || !position.y.is_finite() || position.x.abs() > 1.0e9 || position.y.abs() > 1.0e9 {
+            return Err(bad("masks.translate", "position is outside the supported range"));
+        }
+        // Existing Path animations record moves on Path until a separate transform is set.
+        if m.path.is_animated() && m.position_param.is_none() && m.anchor_param.is_none() && m.anchor.is_none() {
+            let path = m.path_at(t).transformed(&Affine::translate(d.x, d.y));
+            set_path_at(m, t, path);
+            return Ok(());
+        }
+        let default_position = m.position_at(t);
+        let param = m.position_param.get_or_insert_with(|| filmcraft_project::Param::new(ParamValue::Vec2(default_position)));
+        param.set_at(t, ParamValue::Vec2(position));
         Ok(())
     })?;
     Ok(Value::Null)
@@ -498,6 +661,7 @@ fn add_vertex(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let at = p.get("at").and_then(pt).ok_or_else(|| bad("masks.addVertex", "need `at`"))?;
     edit_mask(s, p, "Add Mask Vertex", move |m, t| {
+        let at = m.base_point_from_transformed(t, at);
         let n = m.path_at(t).vertices.len();
         // clamp against the length before any insertion, so the index stays valid in the grown path
         let i = after.saturating_add(1).min(n);
@@ -592,7 +756,9 @@ fn toggle_smooth(s: &mut Session, p: &Value) -> Result<Value> {
 /// keyframe so an animated path keeps interpolating. Returns how many corners were rounded.
 fn round_corners(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "masks.roundCorners";
-    let radius = f64_p(p, "radius").filter(|r| r.is_finite() && *r > 0.0).ok_or_else(|| bad(ID, "need `radius` (pixels, > 0)"))?;
+    // Only the numeric editor reuses the original path. A one-shot fillet operates on visible corners.
+    let adjustable = bool_p(p, "adjustable").unwrap_or(false);
+    let radius = f64_p(p, "radius").filter(|r| r.is_finite() && *r >= 0.0).ok_or_else(|| bad(ID, "need `radius` (pixels, ≥ 0)"))?;
     let only: Option<Vec<usize>> = match p.get("vertices") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -607,14 +773,34 @@ fn round_corners(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let rounded = edit_mask(s, p, "Round Mask Corners", move |m, t| {
-        let mut corners = m.path_at(t).roundable_corners();
+        if radius == 0.0 {
+            if !adjustable {
+                return Err(bad(ID, "radius must be positive"));
+            }
+            let Some(base) = m.roundness_base.take() else { return Err(bad(ID, "mask has no numeric corner radius to reset")) };
+            m.path = base;
+            m.corner_radius = 0.0;
+            return Ok(1);
+        }
+        let base = if adjustable { m.roundness_base.as_ref() } else { None }.unwrap_or(&m.path).clone();
+        let base_path = match base.value_at(t) {
+            ParamValue::Path(path) => path,
+            _ => return Err(bad(ID, "mask path is not a path")),
+        };
+        let mut corners = base_path.roundable_corners();
         if let Some(only) = &only {
             corners.retain(|i| only.binary_search(i).is_ok());
         }
         if corners.is_empty() {
             return Err(bad(ID, "no sharp corner between straight edges to round"));
         }
-        drop_all(m, t, |path| *path = path.with_rounded_corners(radius, &corners));
+        m.path = base.clone();
+        m.path.map_values(|v| match v {
+            ParamValue::Path(path) => ParamValue::Path(path.with_rounded_corners(radius, &corners)),
+            other => other,
+        });
+        m.roundness_base = adjustable.then_some(base);
+        m.corner_radius = if adjustable { radius } else { 0.0 };
         Ok(corners.len())
     })?;
     Ok(json!({"corners": rounded}))
@@ -652,6 +838,10 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             let mt = it.effect_time_at(mask_time(it, at, ph, seq.settings.frame_rate));
             for (ei, e) in it.effects.iter().enumerate() {
                 for (mi, m) in e.masks.iter().enumerate() {
+                    let path = m.transformed_path_at(mt);
+                    let size = m.size_at(mt);
+                    let position = m.position_at(mt);
+                    let anchor = m.anchor_at(mt);
                     out.push(json!({
                         "clip": it.id.0,
                         "effect": ei,
@@ -664,8 +854,14 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                         "feather": m.feather.f64_at(mt),
                         "opacity": m.opacity.f64_at(mt),
                         "expansion": m.expansion.f64_at(mt),
-                        "path": path_to_json(&m.path_at(mt)),
+                        "position": [position.x, position.y],
+                        "size": [size.x, size.y],
+                        "anchor": [anchor.x, anchor.y],
+                        "path": path_to_json(&path),
                         "pathKeyframes": m.path.keyframes.iter().map(|k| k.time.0).collect::<Vec<_>>(),
+                        "positionKeyframes": m.position_param.as_ref().map(|param| param.keyframes.iter().map(|key| key.time.0).collect::<Vec<_>>()).unwrap_or_default(),
+                        "sizeKeyframes": m.size_param.as_ref().map(|param| param.keyframes.iter().map(|key| key.time.0).collect::<Vec<_>>()).unwrap_or_default(),
+                        "anchorKeyframes": m.anchor_param.as_ref().map(|param| param.keyframes.iter().map(|key| key.time.0).collect::<Vec<_>>()).unwrap_or_default(),
                         "selected": s.state.selected_mask == Some(MaskSel { clip: it.id, effect: ei, mask: mi }),
                     }));
                 }
@@ -769,7 +965,8 @@ fn track(s: &mut Session, p: &Value) -> Result<Value> {
     job.progress.total.store(steps as u64, std::sync::atomic::Ordering::Relaxed);
     let keys: Arc<Mutex<Vec<(Tick, MaskPath)>>> = Arc::default();
     let (prog, res, out) = (job.progress.clone(), job.result.clone(), keys.clone());
-    let start_path = mask.path_at(mt0);
+    let transform_mask = mask.clone();
+    let start_path = mask.transformed_path_at(mt0);
     let run = move || {
         use std::sync::atomic::Ordering;
         let t0 = web_time::Instant::now();
@@ -784,7 +981,7 @@ fn track(s: &mut Session, p: &Value) -> Result<Value> {
         match gray(mt0) {
             Err(e) => err = Some(format!("can't decode the clip: {e}")),
             Ok((mut prev, mut k_prev)) => {
-                lock(&out).push((mt0, path.clone()));
+                lock(&out).push((mt0, transform_mask.base_path_from_transformed(mt0, path.clone())));
                 for step in 1..=steps {
                     if prog.cancel.load(Ordering::Relaxed) {
                         err = Some("stopped".into());
@@ -806,7 +1003,7 @@ fn track(s: &mut Session, p: &Value) -> Result<Value> {
                     // frame pixels → clip pixels
                     let m = Affine::scale(1.0 / k, 1.0 / k).then_apply(&st.transform).then_apply(&Affine::scale(k_prev, k_prev));
                     path = path.transformed(&m);
-                    lock(&out).push((t, path.clone()));
+                    lock(&out).push((t, transform_mask.base_path_from_transformed(t, path.clone())));
                     done += 1;
                     prog.done.store(done, Ordering::Relaxed);
                     *lock(&prog.status) = format!("Frame {step} of {steps} · {} features", st.inliers);

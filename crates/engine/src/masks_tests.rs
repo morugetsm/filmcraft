@@ -667,3 +667,37 @@ fn a_mask_edit_past_the_out_point_leaves_one_key_in_the_last_frame() {
     assert_eq!(times(&s), vec![mt], "the key saved on the last tick is replaced");
     assert_eq!(s.execute("masks.list", json!({"clip": clip.0})).unwrap()["masks"][0]["feather"], 25.0);
 }
+
+#[test]
+fn geometry_edits_replace_last_tick_keys() {
+    let (mut s, clip) = demo();
+    let it = s.active_sequence().unwrap().find_item(clip).unwrap().1.clone();
+    let rate = s.sequence_rate();
+    let last = it.end() - Tick(1);
+    let mt = it.effect_time_at(rate.snap(last));
+    s.execute("masks.add", json!({"clip":clip.0,"effect":"opacity"})).unwrap();
+    s.set_playhead(it.end() + rate.tick_of(3));
+    let mut edit = json!({"clip":clip.0,"effect":"opacity","mask":0,"position":[50,50],"size":[100,100],"anchor":[50,50]});
+    s.execute("masks.set", edit.clone()).unwrap();
+    for id in ["position", "size", "anchor"] {
+        s.execute("effects.addKeyframe", json!({"clip":clip.0,"effect":"opacity","mask":0,"param":id,"time":last.0})).unwrap();
+        edit[id] = json!([80, 90]);
+    }
+    s.execute("masks.set", edit).unwrap();
+    let item = s.active_sequence().unwrap().find_item(clip).unwrap().1;
+    let mask = &item.effect("opacity").unwrap().masks[0];
+    for id in ["position", "size", "anchor"] {
+        assert_eq!(mask.param(id).unwrap().keyframes.iter().map(|k| k.time).collect::<Vec<_>>(), vec![mt], "{id}");
+    }
+}
+
+#[test]
+fn numeric_rounding_can_be_revised_and_reset() {
+    let (mut s, clip) = demo();
+    s.execute("masks.add", json!({"clip":clip.0,"shape":"polygon"})).unwrap();
+    let before = s.execute("masks.list", json!({})).unwrap()["masks"][0]["path"].clone();
+    for radius in [20, 10, 0] {
+        s.execute("masks.roundCorners", json!({"radius":radius,"adjustable":true})).unwrap();
+    }
+    assert_eq!(s.execute("masks.list", json!({})).unwrap()["masks"][0]["path"], before);
+}

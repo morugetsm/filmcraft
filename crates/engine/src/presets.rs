@@ -774,14 +774,22 @@ pub fn instantiate(p: &EffectPreset, target: &TrackItem, size: (u32, u32)) -> Ve
                 }
                 prm.keyframes.sort_by_key(|k| k.time);
                 prm.keyframes.dedup_by_key(|k| k.time);
-                if geometric {
+            }
+            if geometric {
+                // Position, Size and Anchor are clip-pixel points/dimensions.
+                if let Some(anchor) = &mut m.anchor {
+                    anchor.x *= sx;
+                    anchor.y *= sy;
+                }
+                for prm in [Some(&mut m.path), m.position_param.as_mut(), m.size_param.as_mut(), m.anchor_param.as_mut(), m.roundness_base.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
                     scale_value(&mut prm.value, sx, sy);
                     for k in &mut prm.keyframes {
                         scale_value(&mut k.value, sx, sy);
                     }
                 }
-            }
-            if geometric {
                 // feather / expansion are lengths: scale by the mean factor
                 let s = (sx * sy).sqrt();
                 for prm in [&mut m.feather, &mut m.expansion] {

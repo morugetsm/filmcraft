@@ -8,10 +8,10 @@
 //! produce the same [`MaskPath`] and the same rasterizer, keyframe interpolation and tracker apply
 //! to each.
 //!
-//! A mask has a keyframable *Mask Path* (vertex-wise interpolation when the vertex counts match,
-//! hold otherwise), *Feather* (falloff width in pixels, centred on the edge), *Opacity* (%),
-//! *Expansion* (pixels, grows/shrinks the shape by signed distance), *Inverted*, and a combine
-//! [`MaskMode`] with the masks above it. Coverage is computed by `filmcraft_render::mask`.
+//! Mask Path, Position, Size and Anchor are independent keyframable parameters. Position places
+//! the anchor in clip pixels; Size gives the mask dimensions in clip pixels. Feather, Opacity and
+//! Expansion control coverage, with Inverted and [`MaskMode`] controlling combination. Coverage
+//! is computed by `filmcraft_render::mask`.
 
 use filmcraft_geom::{Affine, Vec2};
 use serde::{Deserialize, Serialize};
@@ -377,6 +377,24 @@ impl TrackMethod {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mask {
     pub name: String,
+    /// Optional pivot in clip pixels for numeric size changes. `None` follows the current path center.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Vec2>,
+    /// Animated pivot values, kept separate so older projects' static `anchor` remains readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_param: Option<Param>,
+    /// Animated translation of the mask, independent of its path and size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_param: Option<Param>,
+    /// Animated X/Y dimensions in clip pixels, transformed around the mask anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_param: Option<Param>,
+    /// Current numeric corner radius, in clip pixels.
+    #[serde(default)]
+    pub corner_radius: f64,
+    /// Original path retained so a rounded mask's radius can be edited or reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roundness_base: Option<Param>,
     /// `ParamValue::Path`.
     pub path: Param,
     /// Feather width in clip pixels (≥ 0).
@@ -399,12 +417,18 @@ pub struct Mask {
 }
 
 /// Mask parameter ids (keyframe commands address them with `"mask": n`).
-pub const MASK_PARAMS: [&str; 4] = ["path", "feather", "opacity", "expansion"];
+pub const MASK_PARAMS: [&str; 7] = ["path", "position", "size", "anchor", "feather", "opacity", "expansion"];
 
 impl Mask {
     pub fn new(name: impl Into<String>, path: MaskPath) -> Self {
         Self {
             name: name.into(),
+            anchor: None,
+            anchor_param: None,
+            position_param: None,
+            size_param: None,
+            corner_radius: 0.0,
+            roundness_base: None,
             path: Param::new(ParamValue::Path(path)),
             feather: Param::new(ParamValue::Float(10.0)),
             opacity: Param::new(ParamValue::Float(100.0)),
@@ -421,6 +445,9 @@ impl Mask {
             "feather" => Some(&self.feather),
             "opacity" => Some(&self.opacity),
             "expansion" => Some(&self.expansion),
+            "anchor" => self.anchor_param.as_ref(),
+            "position" => self.position_param.as_ref(),
+            "size" => self.size_param.as_ref(),
             _ => None,
         }
     }
@@ -430,6 +457,9 @@ impl Mask {
             "feather" => Some(&mut self.feather),
             "opacity" => Some(&mut self.opacity),
             "expansion" => Some(&mut self.expansion),
+            "anchor" => self.anchor_param.as_mut(),
+            "position" => self.position_param.as_mut(),
+            "size" => self.size_param.as_mut(),
             _ => None,
         }
     }
@@ -439,13 +469,166 @@ impl Mask {
             _ => MaskPath::default(),
         }
     }
+    pub fn anchor_at(&self, t: filmcraft_time::Tick) -> Vec2 {
+        let path = self.path_at(t);
+        let (center, _, _) = path_bounds(&path);
+        self.anchor_param
+            .as_ref()
+            .and_then(|param| match param.value_at(t) {
+                ParamValue::Vec2(point) if point.x.is_finite() && point.y.is_finite() && point.x.abs() <= 1.0e9 && point.y.abs() <= 1.0e9 => Some(point),
+                _ => None,
+            })
+            .or_else(|| self.anchor.filter(|point| point.x.is_finite() && point.y.is_finite() && point.x.abs() <= 1.0e9 && point.y.abs() <= 1.0e9))
+            .unwrap_or(center)
+    }
+    /// Position is the output location of the mask anchor, like a clip's Motion Position.
+    pub fn position_at(&self, t: filmcraft_time::Tick) -> Vec2 {
+        let (path_center, _, _) = path_bounds(&self.path_at(t));
+        // The old static anchor field also served as the mask's initial position. Do not derive
+        // Position from the animated Anchor parameter: that would make the two fields move as a
+        // linked pair until Position happened to get its first keyframe.
+        let default_position =
+            self.anchor.filter(|point| point.x.is_finite() && point.y.is_finite() && point.x.abs() <= 1.0e9 && point.y.abs() <= 1.0e9).unwrap_or(path_center);
+        self.position_param
+            .as_ref()
+            .and_then(|param| match param.value_at(t) {
+                ParamValue::Vec2(point) if point.x.is_finite() && point.y.is_finite() && point.x.abs() <= 1.0e9 && point.y.abs() <= 1.0e9 => Some(point),
+                _ => None,
+            })
+            .unwrap_or(default_position)
+    }
+    pub fn size_at(&self, t: filmcraft_time::Tick) -> Vec2 {
+        let (_, width, height) = path_bounds(&self.path_at(t));
+        self.size_param
+            .as_ref()
+            .and_then(|param| match param.value_at(t) {
+                ParamValue::Vec2(size) if size.x.is_finite() && size.x > 0.0 && size.x <= 1.0e9 && size.y.is_finite() && size.y > 0.0 && size.y <= 1.0e9 => {
+                    Some(size)
+                }
+                _ => None,
+            })
+            .unwrap_or(Vec2::new(width, height))
+    }
+    /// Clip-space bounds of the displayed path, expressed as centre and extent.
+    pub fn bounds(path: &MaskPath) -> (Vec2, f64, f64) {
+        path_bounds(path)
+    }
+
+    /// Resize around the opposite edge without rewriting the path or its tangents.
+    /// Each side component is -1 (minimum), 0 (unchanged), or 1 (maximum).
+    pub fn resized_geometry_at(&self, t: filmcraft_time::Tick, side: Vec2, delta: Vec2) -> Option<(Vec2, Vec2)> {
+        let (center, width, height) = path_bounds(&self.transformed_path_at(t));
+        let pos = self.position_at(t);
+        let size = self.size_at(t);
+        let axis = |center: f64, extent: f64, pos: f64, size: f64, side: f64, delta: f64| {
+            if !extent.is_finite() || extent <= f64::EPSILON || !delta.is_finite() {
+                return None;
+            }
+            if side == 0.0 {
+                return Some((pos, size));
+            }
+            let fixed = center - side * extent * 0.5;
+            let scale = (extent + side * delta).max(0.1) / extent;
+            let next = fixed + (pos - fixed) * scale;
+            let length = size * scale;
+            (next.abs() <= 1.0e9 && length > 0.0 && length <= 1.0e9).then_some((next, length))
+        };
+        let (x, w) = axis(center.x, width, pos.x, size.x, side.x, delta.x)?;
+        let (y, h) = axis(center.y, height, pos.y, size.y, side.y, delta.y)?;
+        Some((Vec2::new(x, y), Vec2::new(w, h)))
+    }
+
+    pub fn size_scale_at(&self, t: filmcraft_time::Tick) -> Vec2 {
+        let (_, width, height) = path_bounds(&self.path_at(t));
+        let size = self.size_at(t);
+        if !width.is_finite() || !height.is_finite() || width <= f64::EPSILON || height <= f64::EPSILON {
+            return Vec2::new(1.0, 1.0);
+        }
+        let sx = size.x / width;
+        let sy = size.y / height;
+        Vec2::new(if sx.is_finite() && sx > 0.0 && sx <= 1.0e6 { sx } else { 1.0 }, if sy.is_finite() && sy > 0.0 && sy <= 1.0e6 { sy } else { 1.0 })
+    }
+    /// Mask path after its independent Position, Size and Anchor parameters are applied.
+    pub fn transformed_path_at(&self, t: filmcraft_time::Tick) -> MaskPath {
+        let mut path = self.path_at(t);
+        let (_, width, height) = path_bounds(&path);
+        if !width.is_finite() || !height.is_finite() || width <= f64::EPSILON || height <= f64::EPSILON {
+            return path;
+        }
+        let anchor = self.anchor_at(t);
+        let position = self.position_at(t);
+        let scale = self.size_scale_at(t);
+        for vertex in &mut path.vertices {
+            vertex.p = Vec2::new(position.x + (vertex.p.x - anchor.x) * scale.x, position.y + (vertex.p.y - anchor.y) * scale.y);
+            vertex.t_in = Vec2::new(vertex.t_in.x * scale.x, vertex.t_in.y * scale.y);
+            vertex.t_out = Vec2::new(vertex.t_out.x * scale.x, vertex.t_out.y * scale.y);
+        }
+        if path.vertices.iter().all(|vertex| {
+            vertex.p.x.is_finite()
+                && vertex.p.y.is_finite()
+                && vertex.t_in.x.is_finite()
+                && vertex.t_in.y.is_finite()
+                && vertex.t_out.x.is_finite()
+                && vertex.t_out.y.is_finite()
+        }) {
+            path
+        } else {
+            self.path_at(t)
+        }
+    }
+    /// Base-path coordinates corresponding to a point displayed after Position/Size/Anchor.
+    pub fn base_point_from_transformed(&self, t: filmcraft_time::Tick, point: Vec2) -> Vec2 {
+        let anchor = self.anchor_at(t);
+        let position = self.position_at(t);
+        let scale = self.size_scale_at(t);
+        Vec2::new(anchor.x + (point.x - position.x) / scale.x, anchor.y + (point.y - position.y) / scale.y)
+    }
+    /// Base-path tangents corresponding to vectors in transformed clip space.
+    pub fn base_vector_from_transformed(&self, t: filmcraft_time::Tick, vector: Vec2) -> Vec2 {
+        let scale = self.size_scale_at(t);
+        Vec2::new(vector.x / scale.x, vector.y / scale.y)
+    }
+    /// Convert a complete displayed path back into the independent Mask Path parameter space.
+    pub fn base_path_from_transformed(&self, t: filmcraft_time::Tick, mut path: MaskPath) -> MaskPath {
+        for vertex in &mut path.vertices {
+            vertex.p = self.base_point_from_transformed(t, vertex.p);
+            vertex.t_in = self.base_vector_from_transformed(t, vertex.t_in);
+            vertex.t_out = self.base_vector_from_transformed(t, vertex.t_out);
+        }
+        path
+    }
     pub fn is_animated(&self) -> bool {
         MASK_PARAMS.iter().any(|p| self.param(p).is_some_and(Param::is_animated))
     }
     /// Keyframe times of every mask parameter (for the keyframe lane / presets).
-    pub fn params_mut(&mut self) -> [&mut Param; 4] {
-        [&mut self.path, &mut self.feather, &mut self.opacity, &mut self.expansion]
+    pub fn params_mut(&mut self) -> Vec<&mut Param> {
+        let mut params = vec![&mut self.path, &mut self.feather, &mut self.opacity, &mut self.expansion];
+        if let Some(position) = &mut self.position_param {
+            params.push(position);
+        }
+        if let Some(size) = &mut self.size_param {
+            params.push(size);
+        }
+        if let Some(anchor) = &mut self.anchor_param {
+            params.push(anchor);
+        }
+        if let Some(base) = &mut self.roundness_base {
+            params.push(base);
+        }
+        params
     }
+}
+
+fn path_bounds(path: &MaskPath) -> (Vec2, f64, f64) {
+    let points = path.flatten(0.5);
+    if points.is_empty() {
+        return (Vec2::ZERO, 0.0, 0.0);
+    }
+    let min_x = points.iter().map(|point| point.x).fold(f64::INFINITY, f64::min);
+    let max_x = points.iter().map(|point| point.x).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = points.iter().map(|point| point.y).fold(f64::INFINITY, f64::min);
+    let max_y = points.iter().map(|point| point.y).fold(f64::NEG_INFINITY, f64::max);
+    (Vec2::new((min_x + max_x) * 0.5, (min_y + max_y) * 0.5), max_x - min_x, max_y - min_y)
 }
 
 /// Parameter schemas of the mask rows in Effect Controls (and the MCP schema).
@@ -463,6 +646,9 @@ pub fn mask_param_defs() -> &'static [ParamDef] {
         };
         vec![
             ParamDef { id: "path", label: "Mask Path", kind: ParamKind::Path, default: ParamValue::Path(MaskPath::default()), animatable: true, group: None },
+            ParamDef { id: "position", label: "Position", kind: ParamKind::Point, default: ParamValue::Vec2(Vec2::ZERO), animatable: true, group: None },
+            ParamDef { id: "size", label: "Size", kind: ParamKind::Point, default: ParamValue::Vec2(Vec2::new(1.0, 1.0)), animatable: true, group: None },
+            ParamDef { id: "anchor", label: "Anchor Point", kind: ParamKind::Point, default: ParamValue::Vec2(Vec2::ZERO), animatable: true, group: None },
             fl("feather", "Mask Feather", 10.0, (0.0, 10_000.0), (0.0, 500.0), ""),
             fl("opacity", "Mask Opacity", 100.0, (0.0, 100.0), (0.0, 100.0), " %"),
             fl("expansion", "Mask Expansion", 0.0, (-10_000.0, 10_000.0), (-500.0, 500.0), ""),
@@ -474,6 +660,22 @@ pub fn mask_param_defs() -> &'static [ParamDef] {
 mod tests {
     use super::*;
     use filmcraft_time::Tick;
+
+    #[test]
+    fn resizing_a_scaled_mask_keeps_the_opposite_edge_and_custom_anchor() {
+        let t = Tick::ZERO;
+        let path = MaskPath::rect(0.0, 0.0, 100.0, 100.0);
+        let mut m = Mask::new("Box", path.clone());
+        m.anchor = Some(Vec2::new(25.0, 50.0));
+        m.size_param = Some(Param::new(ParamValue::Vec2(Vec2::new(200.0, 100.0))));
+        let (pos, size) = m.resized_geometry_at(t, Vec2::new(1.0, 0.0), Vec2::new(100.0, 42.0)).unwrap();
+        assert_eq!(size, Vec2::new(300.0, 100.0));
+        m.position_param = Some(Param::new(ParamValue::Vec2(pos)));
+        m.size_param = Some(Param::new(ParamValue::Vec2(size)));
+        assert_eq!(path_bounds(&m.transformed_path_at(t)), (Vec2::new(125.0, 50.0), 300.0, 100.0));
+        assert_eq!(m.path_at(t), path);
+        assert!(m.resized_geometry_at(t, Vec2::new(1.0, 0.0), Vec2::new(f64::NAN, 0.0)).is_none());
+    }
 
     /// A mask's colour range (schema v20) is kept as read and written back unchanged, not dropped on save.
     #[test]

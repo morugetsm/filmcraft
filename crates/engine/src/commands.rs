@@ -4285,10 +4285,24 @@ fn build() -> Vec<CommandSpec> {
                         e.enabled = true;
                     }
                     // instances saved before a parameter existed get it from the definition
-                    if !e.params.contains_key(&pid)
+                    if pq.get("mask").is_none_or(Value::is_null)
+                        && !e.params.contains_key(&pid)
                         && let Some(d) = e.def().and_then(|d| d.param(&pid))
                     {
                         e.params.insert(pid.clone(), filmcraft_project::Param::new(d.default.clone()));
+                    }
+                    if let Some(mask_index) = pq.get("mask").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
+                        && let Some(mask) = e.masks.get_mut(mask_index)
+                    {
+                        crate::masks::ensure_geometry_param(mask, &pid, mt);
+                    }
+                    if let Some(mask_index) = pq.get("mask").and_then(Value::as_u64).and_then(|index| usize::try_from(index).ok())
+                        && matches!(pid.as_str(), "position" | "size" | "anchor")
+                    {
+                        let mask = e.masks.get(mask_index).ok_or_else(|| bad("effects.setParam", "no such mask"))?;
+                        let template = mask.param(&pid).ok_or_else(|| bad("effects.setParam", format!("no param `{pid}`")))?;
+                        let candidate = json_to_param(&template.value, &val).ok_or_else(|| bad("effects.setParam", "value has the wrong type"))?;
+                        crate::masks::validate_geometry_param(mask, &pid, &candidate, mt, "effects.setParam")?;
                     }
                     let (keyframes, v, old) = {
                         let prm = crate::masks::target_param(e, &pq, &pid).ok_or_else(|| bad("effects.setParam", format!("no param `{pid}`")))?;
@@ -4411,6 +4425,11 @@ fn build() -> Vec<CommandSpec> {
                     }
                     // Fill Alpha has no stopwatch. Other effects keep their existing command behavior.
                     let fill_alpha = u64_p(p, "mask").is_none() && e.effect == "lens_distortion" && pid == "fill_alpha";
+                    if let Some(mask_index) = p.get("mask").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
+                        && let Some(mask) = e.masks.get_mut(mask_index)
+                    {
+                        crate::masks::ensure_geometry_param(mask, &pid, mt);
+                    }
                     let prm = crate::masks::target_param(e, p, &pid).ok_or_else(|| bad("effects.toggleAnimation", "no such param"))?;
                     if fill_alpha && !prm.is_animated() {
                         return Err(bad("effects.toggleAnimation", format!("`{pid}` cannot be animated")));

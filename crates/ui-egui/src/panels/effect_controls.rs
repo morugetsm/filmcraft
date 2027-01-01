@@ -462,7 +462,9 @@ fn show_body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, clips: &[(Cl
                                     rows::custom_setup_row(app, ui, *clip, *effect, &e.effect);
                                 }
                             }
-                            rows::RowContent::MaskTools { .. } | rows::RowContent::MaskInverted { .. } if matches!(cell, Cell::Content) => {
+                            rows::RowContent::MaskTools { .. } | rows::RowContent::MaskRadius { .. } | rows::RowContent::MaskInverted { .. }
+                                if matches!(cell, Cell::Content) =>
+                            {
                                 crate::panels::masks::mask_cell(app, ui, *clip, content);
                             }
                             rows::RowContent::MaskGroup { .. } if matches!(cell, Cell::Trailing) => {
@@ -476,8 +478,10 @@ fn show_body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, clips: &[(Cl
                                     e.def().and_then(|d| d.param(param))
                                 };
                                 let Some(pd) = pd else { continue };
+                                let fallback =
+                                    mask.and_then(|k| e.masks.get(k)).and_then(|m| rows::geometry_default(m, param, effect_time_now(item, playhead, rate)));
                                 let p = match mask {
-                                    Some(m) => e.masks.get(*m).and_then(|m| m.param(param)),
+                                    Some(m) => e.masks.get(*m).and_then(|m| m.param(param)).or(fallback.as_ref()),
                                     None => e.params.get(*param),
                                 };
                                 if let (rows::RowContent::Param { .. }, Cell::Value, Some(p)) = (content, cell, p) {

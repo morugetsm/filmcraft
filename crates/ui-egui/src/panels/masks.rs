@@ -10,6 +10,7 @@
 //! (`program.mask.offset.0`) and expansion (`program.mask.offset.1`) handles, and a widget per
 //! roundable corner (`program.mask.widget.<i>`).
 
+use egui::Pos2;
 use filmcraft_geom::Vec2;
 use filmcraft_project::{ClipId, EffectInstance, MaskPath, MaskVertex, TrackItem};
 use filmcraft_time::Tick;
@@ -99,7 +100,7 @@ pub(crate) fn canvas_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let Some(mask) = item.effects.get(sel.effect).and_then(|e| e.masks.get(sel.mask)) else { return };
     let mt = item.effect_time_at(ph);
     let Some(to_doc) = clip_to_doc(app, &item, mt) else { return };
-    let path = mask.path_at(mt);
+    let path = mask.transformed_path_at(mt);
     let feather = mask.feather.f64_at(mt).max(0.0);
     let expansion = mask.expansion.f64_at(mt);
     // The selection names vertices by index: a path with another vertex count (an edit, an undo, a command) is
@@ -115,6 +116,9 @@ pub(crate) fn canvas_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
     let canvas_rect = ui.max_rect();
     let merge = format!("mask:{}:{}:{}", sel.clip.0, sel.effect, sel.mask);
     let target = json!({"clip": sel.clip.0, "effect": sel.effect, "mask": sel.mask});
+    if bounds_editor(app, ui, mask, mt, &path, to_doc, &target) {
+        return;
+    }
     let mut out = BezierOverlay::new(tl!("Mask path"), Bind::bound(&mut paths), &app.ui.mask_vertices)
         .automation_key("program.mask")
         .object_transform(to_doc)
@@ -174,10 +178,14 @@ pub(crate) fn canvas_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         app.ui.mask_vertices = selection;
     }
     for event in out.edit.events {
-        let event = event
-            .map(|paths| paths.first().and_then(|p| p.subpaths.first()).map_or(Value::Null, |sub| filmcraft_engine::masks::path_to_json(&mask_path_of(sub))));
+        let event = event.map(|paths| {
+            paths
+                .first()
+                .and_then(|p| p.subpaths.first())
+                .map_or(Value::Null, |sub| filmcraft_engine::masks::path_to_json(&mask.base_path_from_transformed(mt, mask_path_of(sub))))
+        });
         let mut params = target.clone();
-        params["path"] = event.value().filter(|v| !v.is_null()).cloned().unwrap_or_else(|| filmcraft_engine::masks::path_to_json(&path));
+        params["path"] = event.value().filter(|v| !v.is_null()).cloned().unwrap_or_else(|| filmcraft_engine::masks::path_to_json(&mask.path_at(mt)));
         if let Err(err) = crate::value_edit::run(app, &event, "masks.set", params, &merge) {
             app.ui.status = err;
         }
@@ -429,6 +437,10 @@ pub(crate) fn mask_rows(
         for pd in filmcraft_project::mask::mask_param_defs() {
             rows::param_row(app, b, ParamAt { clip, it, idx, e, mask: Some(k), pd }, mt);
         }
+        let content = RowContent::MaskRadius { effect: idx, mask: k };
+        b.infos.push(PropertyRowInfo::new(rows::row_key(clip, &content), RowKind::Plain, tl!("Radius")).depth(1));
+        b.content.push(content);
+        b.lanes.push(LaneKeys::default());
         let content = RowContent::MaskInverted { effect: idx, mask: k };
         b.infos.push(PropertyRowInfo::new(rows::row_key(clip, &content), RowKind::Plain, tl!("Inverted")).depth(1));
         b.content.push(content);
@@ -449,7 +461,10 @@ pub(crate) fn mask_cell(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId,
     use craft::ui::primitives::IconSpec;
 
     let idx = match content {
-        RowContent::MaskTools { effect } | RowContent::MaskGroup { effect, .. } | RowContent::MaskInverted { effect, .. } => *effect,
+        RowContent::MaskTools { effect }
+        | RowContent::MaskGroup { effect, .. }
+        | RowContent::MaskRadius { effect, .. }
+        | RowContent::MaskInverted { effect, .. } => *effect,
         _ => return,
     };
     let Some(effect) = app.session.active_sequence().and_then(|s| s.find_item(clip)).and_then(|(_, it)| it.effects.get(idx)).cloned() else { return };
@@ -466,6 +481,15 @@ pub(crate) fn mask_cell(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId,
                         .clicks
                         > 0
                         && let Err(err) = app.session.execute("masks.add", json!({"clip": clip.0, "effect": idx, "shape": shape}))
+                    {
+                        app.ui.status = err.to_string();
+                    }
+                }
+                if app.session.state.mask_clipboard.is_some() {
+                    let paste = ui.button(tl!("Paste Mask"));
+                    app.auto.add_response(&format!("{base}.mask.paste"), &paste, "Paste Mask");
+                    if paste.clicked()
+                        && let Err(err) = app.session.execute("masks.paste", json!({"clip":clip.0,"effect":idx}))
                     {
                         app.ui.status = err.to_string();
                     }
@@ -503,6 +527,27 @@ pub(crate) fn mask_cell(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId,
                     app.ui.status = err.to_string();
                 }
             }
+        }
+        RowContent::MaskRadius { mask, .. } => {
+            let Some(m) = effect.masks.get(*mask) else { return };
+            Row::new().show(ui, |ui, _| {
+                let mut radius = m.corner_radius;
+                let field = ui.add(egui::DragValue::new(&mut radius).range(0.0..=100_000.0).suffix(" px"));
+                app.auto.add_response(&format!("{base}.mask{mask}.radius"), &field, "Mask corner radius");
+                if field.changed()
+                    && let Err(err) =
+                        app.session.execute("masks.roundCorners", json!({"clip":clip.0,"effect":idx,"mask":mask,"adjustable":true,"radius":radius}))
+                {
+                    app.ui.status = err.to_string();
+                }
+                let copy = ui.button(tl!("Copy Mask"));
+                app.auto.add_response(&format!("{base}.mask{mask}.copy"), &copy, "Copy Mask");
+                if copy.clicked()
+                    && let Err(err) = app.session.execute("masks.copy", json!({"clip":clip.0,"effect":idx,"mask":mask}))
+                {
+                    app.ui.status = err.to_string();
+                }
+            });
         }
         RowContent::MaskInverted { mask, .. } => {
             let Some(m) = effect.masks.get(*mask) else { return };
@@ -612,9 +657,172 @@ pub fn path_value(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId, effec
     }
 }
 
+fn inside(pts: &[Vec2], p: Vec2) -> bool {
+    let n = pts.len();
+    let mut w = 0;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        if (a.y <= p.y) != (b.y <= p.y) && a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) < p.x {
+            w += if b.y > a.y { 1 } else { -1 };
+        }
+    }
+    w != 0
+}
+
+fn rectangular_path(path: &MaskPath) -> bool {
+    if !path.closed || path.vertices.len() != 4 || path.vertices.iter().any(|v| !v.is_corner()) {
+        return false;
+    }
+    let min_x = path.vertices.iter().map(|v| v.p.x).fold(f64::INFINITY, f64::min);
+    let max_x = path.vertices.iter().map(|v| v.p.x).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = path.vertices.iter().map(|v| v.p.y).fold(f64::INFINITY, f64::min);
+    let max_y = path.vertices.iter().map(|v| v.p.y).fold(f64::NEG_INFINITY, f64::max);
+    min_x.is_finite()
+        && max_x.is_finite()
+        && min_y.is_finite()
+        && max_y.is_finite()
+        && max_x > min_x
+        && max_y > min_y
+        && path.vertices.iter().all(|v| [min_x, max_x].iter().any(|x| (v.p.x - x).abs() < 1e-6) && [min_y, max_y].iter().any(|y| (v.p.y - y).abs() < 1e-6))
+}
+
+fn drag_step(ui: &egui::Ui, id: egui::Id, delta: egui::Vec2) -> egui::Vec2 {
+    let shift = ui.input(|i| i.modifiers.shift);
+    let (raw, applied) = ui.data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(id)).unwrap_or_default();
+    let (raw, applied, step) = shift_drag(raw, applied, delta, shift);
+    ui.data_mut(|d| d.insert_temp(id, (raw, applied)));
+    step
+}
+
+fn shift_drag(raw: egui::Vec2, applied: egui::Vec2, delta: egui::Vec2, shift: bool) -> (egui::Vec2, egui::Vec2, egui::Vec2) {
+    if !(delta.x.is_finite() && delta.y.is_finite()) {
+        return (raw, applied, egui::Vec2::ZERO);
+    }
+    let raw = raw + delta;
+    let target = if shift { constrain_45(Pos2::ZERO, raw.to_pos2()).to_vec2() } else { applied + delta };
+    (raw, target, target - applied)
+}
+
+fn constrain_45(from: Pos2, to: Pos2) -> Pos2 {
+    let v = to - from;
+    if !(v.x.is_finite() && v.y.is_finite()) || v.length_sq() == 0.0 {
+        return to;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let a = (v.y.atan2(v.x) / step).round() * step;
+    let dir = egui::Vec2::new(a.cos(), a.sin());
+    from + dir * v.dot(dir)
+}
+
+fn bounds_editor(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    mask: &filmcraft_project::Mask,
+    mt: Tick,
+    path: &MaskPath,
+    to_doc: craft::behavior::kurbo::Affine,
+    target: &Value,
+) -> bool {
+    use egui::PointerButton::Primary as LEFT;
+    use egui::{Color32, Rect, Sense, Stroke, vec2};
+    let Some(space) = craft::ui::canvas::canvas_space(&craft::ui::runtime::env::Env::of(ui).view()) else { return false };
+    let inverse = to_doc.inverse();
+    let to_screen = |v: Vec2| space.view.to_screen(to_doc * point(v));
+    let to_clip = |p: Pos2| {
+        let q = inverse * space.view.to_doc(p);
+        Vec2::new(q.x, q.y)
+    };
+    let flat = path.flatten(0.5);
+    if !path.closed || flat.len() < 3 {
+        return false;
+    }
+    let screen: Vec<_> = flat.iter().copied().map(to_screen).collect();
+    if !screen.iter().all(|p| p.is_finite()) {
+        return false;
+    }
+    let id = ui.scope_id().with(("mask-bounds", target["clip"].as_u64(), target["effect"].as_u64(), target["mask"].as_u64()));
+    let mut active = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| rectangular_path(path));
+    let panel = ui.clip_rect();
+    let hit = |p: Pos2| panel.contains(p) && inside(&flat, to_clip(p));
+    if ui.input(|i| i.pointer.button_double_clicked(LEFT) && i.pointer.interact_pos().is_some_and(hit)) {
+        active = !active;
+        ui.data_mut(|d| d.insert_temp(id, active));
+    }
+    if !active {
+        return false;
+    }
+    let painter = ui.painter().clone();
+    painter.add(egui::Shape::closed_line(screen.clone(), Stroke::new(1.0, ui.visuals().selection.stroke.color)));
+    let gesture_id = id.with("gesture");
+    let mut gesture = ui.data(|d| d.get_temp::<u64>(gesture_id)).unwrap_or_default();
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        gesture = gesture.wrapping_add(1);
+        ui.data_mut(|d| d.insert_temp(gesture_id, gesture));
+    }
+    let body = ui
+        .interact(Rect::from_points(&screen).intersect(ui.clip_rect()), id.with("body"), Sense::click_and_drag())
+        .on_hover_text(tl!("Double-click inside the mask to toggle bounding-box and point editing"));
+    app.auto.add_response("program.mask.body", &body, &mask.name);
+    if body.drag_started_by(LEFT) {
+        let started_inside = ui.input(|i| i.pointer.press_origin().is_some_and(hit));
+        ui.data_mut(|d| d.insert_temp(id.with("inside"), started_inside));
+    }
+    if body.dragged_by(LEFT) && ui.data(|d| d.get_temp::<bool>(id.with("inside"))).unwrap_or(false) {
+        let step = drag_step(ui, id.with(gesture), body.drag_delta());
+        let by = to_clip(step.to_pos2()) - to_clip(Pos2::ZERO);
+        let pos = mask.position_at(mt) + by;
+        let mut params = target.clone();
+        params["position"] = json!([pos.x, pos.y]);
+        params["merge"] = json!(format!("mask-move-{gesture}"));
+        if let Err(err) = app.session.execute("masks.set", params) {
+            app.ui.status = err.to_string();
+        }
+    }
+    let (center, width, height) = filmcraft_project::Mask::bounds(path);
+    if width <= f64::EPSILON || height <= f64::EPSILON {
+        return false;
+    }
+    let handle = |x: f64, y: f64| to_screen(center + Vec2::new(x * width * 0.5, y * height * 0.5));
+    let corners = [handle(-1., -1.), handle(1., -1.), handle(1., 1.), handle(-1., 1.)];
+    if !corners.iter().all(|p| p.is_finite()) {
+        return false;
+    }
+    let col = Color32::from_rgb(0x5a, 0xb4, 0xff);
+    painter.add(egui::Shape::closed_line(corners.to_vec(), Stroke::new(1.0, col)));
+    let handles = [("tl", -1., -1.), ("tm", 0., -1.), ("tr", 1., -1.), ("mr", 1., 0.), ("br", 1., 1.), ("bm", 0., 1.), ("bl", -1., 1.), ("ml", -1., 0.)];
+    for (name, x, y) in handles {
+        let p = handle(x, y);
+        let hr = Rect::from_center_size(p, vec2(8.0, 8.0));
+        painter.rect_filled(hr, 0.0, Color32::WHITE);
+        painter.rect_stroke(hr, 0.0, Stroke::new(1.0, col), egui::StrokeKind::Middle);
+        let id = id.with(("bounds-handle", name));
+        let response = ui.interact(hr.expand(4.0).intersect(ui.clip_rect()), id, Sense::click_and_drag());
+        app.auto.add(&format!("program.mask.bounds.{name}"), hr, "Mask bounding box");
+        if !response.dragged_by(LEFT) || response.drag_delta() == egui::Vec2::ZERO {
+            continue;
+        }
+        let delta = drag_step(ui, id.with(("delta", gesture)), response.drag_delta());
+        if delta == egui::Vec2::ZERO {
+            continue;
+        }
+        let by = to_clip(p + delta) - to_clip(p);
+        let Some((pos, size)) = mask.resized_geometry_at(mt, Vec2::new(x, y), by) else { continue };
+        let mut params = target.clone();
+        params["position"] = json!([pos.x, pos.y]);
+        params["size"] = json!([size.x, size.y]);
+        params["merge"] = json!(format!("bounds-{gesture}"));
+
+        if let Err(err) = app.session.execute("masks.set", params) {
+            app.ui.status = err.to_string();
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::with_new_mask;
+    use egui::{Pos2, pos2};
     use filmcraft_geom::Vec2;
     use filmcraft_project::{ItemKind, Label, Mask, MaskPath, Project, SequenceSettings, TrackKind, find_effect};
     use filmcraft_time::{FrameRate, Tick, TimeRange};

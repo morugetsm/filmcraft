@@ -27,6 +27,8 @@ pub(crate) enum RowContent {
     MaskTools { effect: usize },
     /// A mask's group row.
     MaskGroup { effect: usize, mask: usize },
+    /// Numeric corner radius and mask clipboard.
+    MaskRadius { effect: usize, mask: usize },
     /// A mask's inverted control.
     MaskInverted { effect: usize, mask: usize },
     /// A parameter's value row.
@@ -134,8 +136,9 @@ pub(super) fn param_label(pd: &filmcraft_project::ParamDef) -> String {
 /// Adds the row of parameter `at` to `b`.
 pub(crate) fn param_row(app: &mut FilmcraftApp, b: &mut RowsBuild, at: ParamAt<'_>, mt: Tick) {
     let ParamAt { clip, it, idx, e, mask, pd } = at;
+    let fallback = mask.and_then(|k| e.masks.get(k)).and_then(|m| geometry_default(m, pd.id, mt));
     let param = match mask {
-        Some(m) => e.masks.get(m).and_then(|m| m.param(pd.id)),
+        Some(m) => e.masks.get(m).and_then(|m| m.param(pd.id)).or(fallback.as_ref()),
         None => e.params.get(pd.id),
     };
     let Some(param) = param else { return };
@@ -482,4 +485,17 @@ mod tests {
             }
         }
     }
+}
+
+pub(super) fn geometry_default(mask: &filmcraft_project::Mask, id: &str, mt: filmcraft_time::Tick) -> Option<filmcraft_project::Param> {
+    if mask.param(id).is_some() {
+        return None;
+    }
+    let point = match id {
+        "anchor" => mask.anchor_at(mt),
+        "size" => mask.size_at(mt),
+        "position" => mask.position_at(mt),
+        _ => return None,
+    };
+    Some(filmcraft_project::Param::new(filmcraft_project::ParamValue::Vec2(point)))
 }

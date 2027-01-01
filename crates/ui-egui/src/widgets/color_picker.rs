@@ -1,4 +1,4 @@
-//! Opaque sRGB colour editing for the colour dialogs and form colour requests, and the one app-side driver that
+//! Effect and graphics colour popovers, opaque sRGB colour editing for the colour dialogs and form colour requests, and the one app-side driver that
 //! lends the app-held system colour panel to the hosted colour editors.
 
 use std::any::Any;
@@ -11,6 +11,42 @@ use craft::ui::runtime::windows::WindowHost;
 use filmcraft_project::HexColor;
 
 use crate::FilmcraftApp;
+
+/// Compact editor shared by graphic, effect and transition rows. Keep the space choice
+/// local to this row. The picker returns encoded channels even while editing linear values.
+pub(crate) fn parameter_popover(
+    ui: &mut egui::Ui,
+    label: String,
+    swatch: String,
+    picker: String,
+    [r, g, b, a]: [f32; 4],
+    alpha: bool,
+) -> craft::color_ui::ui::ColorPopoverOutput {
+    use craft::color_ui::ui::{ColorPopover, ShownSpace};
+    let id = ui.scope_id().with(("color-space", &picker));
+    let space = ui.data(|d| d.get_temp::<ShownSpace>(id)).unwrap_or_default();
+    let color = Srgba::new(r, g, b, if alpha { a } else { 1.0 });
+    let out = ColorPopover::new(label, Bind::given(PickedColor::rgb(color)))
+        .automation_key(swatch)
+        .picker(move |p| p.alpha(alpha).space(Bind::given(space)).copy(true).automation_key(picker.clone()))
+        .show(ui);
+    if let Some(next) = out.space {
+        ui.data_mut(|d| d.insert_temp(id, next));
+    }
+    out
+}
+
+/// Avoid an 8-bit hex round trip, and don't let an opaque swatch overwrite hidden opacity.
+pub(crate) fn parameter_channels([r, g, b, a]: [f32; 4], original_alpha: f32, alpha: bool) -> [f32; 4] {
+    [r, g, b, if alpha { a } else { original_alpha }]
+}
+
+#[test]
+fn parameter_channels_preserve_precision_and_hidden_opacity() {
+    let picked = [0.123456, 0.0001, 0.9999, 0.345678];
+    assert_eq!(parameter_channels(picked, 0.0, true), picked);
+    assert_eq!(parameter_channels(picked, 0.0, false), [0.123456, 0.0001, 0.9999, 0.0]);
+}
 
 /// The source of the app's system colour panel.
 #[derive(Clone, Default)]

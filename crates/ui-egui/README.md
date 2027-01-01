@@ -250,7 +250,9 @@ and project commands. Callers provide a `ColorDraft` built from the colour's RGB
 `SystemPanel` layout (with Choose Color) when a system colour panel can open, and `Compact`
 (the editor inline) when none is available. `app.color_panel` only chooses the panel source;
 it does not hold the draft. Color Grading's grading wheels remain separate: they edit
-grading offsets. Existing effect/graphics pickers retain their alpha/float/color-space semantics.
+grading offsets. Effect and graphics rows use the shared compact picker with encoded and linear RGB
+editing and RGB/hex copy. Edits retain floating-point channels and preserve hidden alpha. Gradient
+stops expose alpha directly.
 
 The same author and hex values are available to Source marker commands. Existing markers
 have an empty author; FilmCraft never infers authorship from the operating-system account.

@@ -2,8 +2,8 @@ use super::{
     ClipId, EffectInstance, FilmcraftApp, ParamValue, Rect, Tick, TrackItem, Value, graphic, is_graphic_clip, json, layer_display_name, layer_indices,
     selected_graphic, session,
 };
+use crate::widgets::color_picker::{parameter_channels, parameter_popover};
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
-use craft::color_ui::ui::{ColorPopover, PickedColor};
 use craft::font_catalog::Catalog;
 use craft::font_manager::picker::FontPicker;
 use craft::theme::{ControlSize, Srgba};
@@ -281,20 +281,22 @@ impl Ctx<'_> {
     }
     fn color(&mut self, vui: &mut egui::Ui, id: &str) {
         let [r, g, b, a] = self.value(id).as_color().unwrap_or([1.0; 4]);
-        let color = Srgba::new(r, g, b, a);
         let alpha = id.starts_with("gradient_");
         let label = self.e.def().and_then(|d| d.param(id)).map_or(id, |d| crate::i18n::I18N.t(crate::i18n::lang(), d.label));
         let key = format!("graphics.prop.{id}");
         // The picker in the popover is its own node: under the well's key a click by key could land in it.
         let picker_key = format!("{key}.picker");
-        let out = ColorPopover::new(label.to_owned(), Bind::given(PickedColor::rgb(color)))
-            .automation_key(key)
-            .picker(move |picker| picker.alpha(alpha).automation_key(picker_key.clone()))
-            .show(vui);
+        let out = parameter_popover(vui, label.to_owned(), key, picker_key, [r, g, b, a], alpha);
         self.picker_open |= out.open;
-        let current = json!(color_hex(color.to_rgba().0, alpha));
         for event in out.events {
-            self.edit(id, event.map(|picked| json!(color_hex(picked.color.to_rgba().0, alpha))), current.clone());
+            self.edit(
+                id,
+                event.map(|picked| {
+                    let c = picked.color;
+                    json!(parameter_channels([c.r, c.g, c.b, c.a], a, alpha))
+                }),
+                json!([r, g, b, a]),
+            );
         }
     }
     /// Draw a combo box for a choice parameter, register it for automation and emit the selected

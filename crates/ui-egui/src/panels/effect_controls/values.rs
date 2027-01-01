@@ -1,7 +1,7 @@
 //! The value cells of an Effect Controls row.
 
+use crate::widgets::color_picker::{parameter_channels, parameter_popover};
 use craft::behavior::{EditEvent, EditEvents, IconId};
-use craft::color_ui::ui::{ColorPopover, PickedColor};
 use craft::font_manager::{Catalog, picker::FontPicker};
 use craft::theme::Srgba;
 use craft::ui::buttons::ToggleButton;
@@ -196,16 +196,19 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, target: &ParamTarg
             apply(app, target, pd.id, events.map(|v| json!(v)), json!(v));
         }
         (ParamKind::Color, ParamValue::Color(c)) => {
-            let color = PickedColor::rgb(Srgba::rgb(c[0], c[1], c[2]));
-            let picker_key = key.clone();
             Row::new().show(ui, |ui, _| {
-                let picker_key = picker_key.clone();
-                let events = ColorPopover::new(label.clone(), Bind::given(color))
-                    .automation_key(format!("{key}.swatch"))
-                    .picker(move |p| p.automation_key(picker_key.clone()))
-                    .show(ui)
-                    .events;
-                apply(app, target, pd.id, events.map(|v| json!([v.color.r, v.color.g, v.color.b, c[3]])), json!(c));
+                let alpha = pd.id.starts_with("gradient_");
+                let events = parameter_popover(ui, label.clone(), format!("{key}.swatch"), key.clone(), *c, alpha).events;
+                apply(
+                    app,
+                    target,
+                    pd.id,
+                    events.map(|picked| {
+                        let v = picked.color;
+                        json!(parameter_channels([v.r, v.g, v.b, v.a], c[3], alpha))
+                    }),
+                    json!(c),
+                );
                 if let ParamTarget::Effect { clip, idx, mask } = target {
                     let drop_target = crate::state::Eyedropper { clip: clip.0, effect: *idx, param: pd.id.to_owned(), mask: *mask };
                     let armed = app.ui.eyedropper.as_ref() == Some(&drop_target);
